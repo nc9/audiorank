@@ -8,7 +8,7 @@ app=~/Applications/AudioRank.app
 label=com.nik.audiorank
 mkdir -p $app/Contents/MacOS
 cp $src/Info.plist $app/Contents/Info.plist
-swiftc -O $src/Sources/main.swift -o $app/Contents/MacOS/AudioRank -framework AppKit -framework CoreAudio
+swiftc -O -module-name AudioRank $src/Sources/*.swift -o $app/Contents/MacOS/AudioRank
 codesign -s - --force $app >/dev/null 2>&1
 echo "built $app"
 [[ ${1:-} == --no-load ]] && exit 0
