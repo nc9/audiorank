@@ -10,6 +10,8 @@
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSMicrophoneUsageDescription</key><string>AudioRank shows a live level meter for your current microphone while its menu is open. Audio is never recorded or sent anywhere.</string>
+  <key>NSCameraUsageDescription</key><string>AudioRank sets your preferred camera and shows when a camera is in use. It never captures video.</string>
+  <key>NSCameraUseContinuityCameraDeviceType</key><true/>
   <key>NSBluetoothAlwaysUsageDescription</key><string>AudioRank reads battery levels of connected Bluetooth headphones.</string>
 </dict>
 </plist>

@@ -1,4 +1,5 @@
-// State + policy: ranked lists, enforcement on connect/disconnect, live battery, volume and input level.
+// State + policy: ranked lists, enforcement on connect/disconnect, privacy switches,
+// live battery, volume, input level and camera-in-use.
 import AVFoundation
 import Combine
 import CoreAudio
@@ -8,6 +9,8 @@ func log(_ s: String) {
     print("\(Date()) \(s)")
     fflush(stdout)
 }
+
+let debugMeter = CommandLine.arguments.contains("--debug-meter")
 
 struct Row: Identifiable, Equatable {
     let uid: String
@@ -28,15 +31,21 @@ final class Store {
         get { d.dictionary(forKey: "names") as? [String: String] ?? [:] }
         set { d.set(newValue, forKey: "names") }
     }
-    var enabled: Bool {
-        get { d.object(forKey: "enabled") as? Bool ?? true }
-        set { d.set(newValue, forKey: "enabled") }
+    func flag(_ key: String, default v: Bool) -> Bool { d.object(forKey: key) as? Bool ?? v }
+    func setFlag(_ key: String, _ v: Bool) { d.set(v, forKey: key) }
+    /// Devices we hardware-muted for privacy ("input|uid"), so turning it off unmutes only those.
+    var muted: Set<String> {
+        get { Set(d.stringArray(forKey: "privacy.muted") ?? []) }
+        set { d.set(Array(newValue).sorted(), forKey: "privacy.muted") }
+    }
+    /// Volumes we zeroed for privacy (devices without a mute control), to restore later.
+    var savedVolumes: [String: Float] {
+        get { d.dictionary(forKey: "privacy.savedVolumes") as? [String: Float] ?? [:] }
+        set { d.set(newValue, forKey: "privacy.savedVolumes") }
     }
 }
 
-let debugMeter = CommandLine.arguments.contains("--debug-meter")
-
-enum MeterState: Equatable { case live, bluetooth, denied, unavailable }
+enum MeterState: Equatable { case live, bluetooth, denied, muted, unavailable }
 
 final class Model: ObservableObject {
     private let store = Store()
@@ -47,10 +56,27 @@ final class Model: ObservableObject {
     @Published private(set) var level: Float = 0
     @Published private(set) var peak: Float = 0
     @Published private(set) var meter: MeterState = .unavailable
+    @Published private(set) var camerasInUse: Set<String> = []
+    /// Devices a privacy switch could not silence (no mute and no volume control).
+    @Published private(set) var unprotected: [Kind: [String]] = [:]
+
     @Published var enabled: Bool {
         didSet {
-            store.enabled = enabled
+            store.setFlag("enabled", enabled)
             if enabled { Kind.allCases.forEach { enforce($0, reason: "enabled") } }
+        }
+    }
+    @Published var micsOff: Bool {
+        didSet {
+            store.setFlag("privacy.micsOff", micsOff)
+            applyPrivacy(.input, micsOff)
+            if visible { startMeter() }
+        }
+    }
+    @Published var soundOff: Bool {
+        didSet {
+            store.setFlag("privacy.soundOff", soundOff)
+            applyPrivacy(.output, soundOff)
         }
     }
 
@@ -65,19 +91,39 @@ final class Model: ObservableObject {
     private var lastListChange = Date.distantPast
     private var engine: AVAudioEngine?
     private var poll: Timer?
+    private var batteryTimer: Timer?
+    private var observers: [NSObjectProtocol] = []
+    private var inUseKVO: [NSKeyValueObservation] = []
 
     init() {
-        enabled = store.enabled
+        enabled = store.flag("enabled", default: true)
+        micsOff = store.flag("privacy.micsOff", default: false)
+        soundOff = store.flag("privacy.soundOff", default: false)
         listen()
         Kind.allCases.forEach { enforce($0, reason: "launch") }
+        // didSet does not run in init: re-apply persisted privacy state
+        // and undo anything left over from a run that ended with a switch on
+        for (k, on) in [(Kind.input, micsOff), (Kind.output, soundOff)] {
+            let leftover = (store.muted.union(store.savedVolumes.keys)).contains { $0.hasPrefix("\(k.rawValue)|") }
+            if on || leftover { applyPrivacy(k, on) }
+        }
+        watchCameras()
     }
 
     // MARK: ranking
 
+    private func available(_ k: Kind) -> [Dev] { k == .camera ? cameraDevices() : devices(k) }
+
+    private func currentUID(_ k: Kind, _ avail: [Dev]) -> String? {
+        if k == .camera { return currentCameraUID() }
+        let id = currentDefault(k)
+        return avail.first { $0.id == id }?.uid
+    }
+
     /// Record names, append newly seen devices to the bottom (seed on first run), publish rows.
     @discardableResult
     func sync(_ k: Kind) -> [Dev] {
-        let avail = devices(k)
+        let avail = available(k)
         var r = store.rank(k).filter { !isPrivateAggregate($0) }
         var n = store.names.filter { !isPrivateAggregate($0.key) }
         for dv in avail { n[dv.uid] = dv.name }
@@ -85,46 +131,61 @@ final class Model: ObservableObject {
         let unknown = avail.filter { !r.contains($0.uid) }
         if r.isEmpty {
             r = seedOrder(k, unknown).map(\.uid)
-            if k == .input { store.setBlocked(k, Set(avail.filter { $0.name.contains("AirPods") }.map(\.uid))) }
+            if k == .input { store.setBlocked(k, Set(avail.filter(\.isBluetooth).map(\.uid))) }
         } else {
             r += unknown.map(\.uid)
         }
         store.setRank(k, r)
 
-        let cur = currentDefault(k)
+        let cur = currentUID(k, avail)
         let blocked = store.blocked(k)
         rows[k] = r.map { uid in
             let dev = avail.first { $0.uid == uid }
             return Row(uid: uid, name: dev?.name ?? n[uid] ?? uid, dev: dev,
-                       blocked: blocked.contains(uid), isCurrent: dev?.id == cur)
+                       blocked: blocked.contains(uid), isCurrent: dev != nil && dev?.uid == cur)
         }
-        current[k] = avail.first { $0.id == cur }
-        if let c = current[k], let v = volume(c.id, k) { volumes[k] = v } else { volumes[k] = nil }
+        current[k] = avail.first { $0.uid == cur }
+        if k != .camera, let c = current[k], let v = volume(c.id, k) { volumes[k] = v } else { volumes[k] = nil }
         return avail
     }
 
     private func seedOrder(_ k: Kind, _ devs: [Dev]) -> [Dev] {
-        let pref = k == .input ? ["RØDE", "MacBook"] : []
-        let cur = currentDefault(k)
+        let cur = currentUID(k, devs)
         func score(_ d: Dev) -> Int {
-            if let i = pref.firstIndex(where: { d.name.contains($0) }) { return i }
-            if k == .output && d.id == cur { return -1 }
-            if k == .input && d.isBluetooth { return 1000 }
-            return 100
+            switch k {
+            case .input:
+                if d.name.contains("RØDE") || d.transport == kAudioDeviceTransportTypeUSB { return 0 }
+                if d.transport == kAudioDeviceTransportTypeBuiltIn { return 1 }
+                return d.isBluetooth ? 1000 : 100
+            case .output:
+                return d.uid == cur ? -1 : 100
+            case .camera:
+                // external webcam, then built-in; iPhone Continuity Camera last (it grabs focus on its own)
+                switch d.transport {
+                case kAudioDeviceTransportTypeUSB: return 0
+                case kAudioDeviceTransportTypeBuiltIn: return 1
+                default: return 100
+                }
+            }
         }
         return devs.enumerated()
             .sorted { (score($0.element), $0.offset) < (score($1.element), $1.offset) }
             .map(\.element)
     }
 
+    private func select(_ k: Kind, _ d: Dev) {
+        if k == .camera { setCamera(d.uid) } else { setDefault(k, d.id) }
+    }
+
     func enforce(_ k: Kind, reason: String) {
         let avail = sync(k)
         guard enabled else { return }
         let blocked = store.blocked(k)
+        let cur = currentUID(k, avail)
         for uid in store.rank(k) where !blocked.contains(uid) {
             guard let d = avail.first(where: { $0.uid == uid }) else { continue }
-            if currentDefault(k) != d.id {
-                setDefault(k, d.id)
+            if cur != d.uid {
+                select(k, d)
                 log("\(k.rawValue) -> \(d.name) (\(reason))")
                 sync(k)
             }
@@ -137,13 +198,16 @@ final class Model: ObservableObject {
         AudioObjectAddPropertyListenerBlock(sys, &a, .main) { [weak self] _, _ in
             guard let self else { return }
             self.lastListChange = Date()
-            Kind.allCases.forEach { self.sync($0) }
+            Kind.audio.forEach { self.sync($0) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                Kind.allCases.forEach { self.enforce($0, reason: "device change") }
+                Kind.audio.forEach { self.enforce($0, reason: "device change") }
+                // a newly connected device must not slip past an active privacy switch
+                if self.micsOff { self.applyPrivacy(.input, true) }
+                if self.soundOff { self.applyPrivacy(.output, true) }
                 if self.visible { self.refreshBatteries() }
             }
         }
-        for k in Kind.allCases {
+        for k in Kind.audio {
             var b = addr(k.defaultSel)
             AudioObjectAddPropertyListenerBlock(sys, &b, .main) { [weak self] _, _ in
                 guard let self else { return }
@@ -155,13 +219,68 @@ final class Model: ObservableObject {
                 if k == .input && self.visible { self.startMeter() }
             }
         }
+        let nc = NotificationCenter.default
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            observers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.enforce(.camera, reason: "camera change")
+                self.watchCameras()
+            })
+        }
+    }
+
+    // MARK: privacy
+
+    /// Mute (or zero) every device of a kind; undo restores what we changed.
+    private func applyPrivacy(_ k: Kind, _ on: Bool) {
+        var saved = store.savedVolumes
+        var muted = store.muted
+        var failed: [String] = []
+        for d in devices(k) {
+            let key = "\(k.rawValue)|\(d.uid)"
+            if on {
+                if setMute(d.id, k, true) { muted.insert(key); continue }
+                if let v = volume(d.id, k) {
+                    if saved[key] == nil { saved[key] = v }
+                    AudioRank.setVolume(d.id, k, 0)
+                } else {
+                    failed.append(d.name)
+                }
+            } else {
+                if muted.remove(key) != nil { setMute(d.id, k, false) }
+                if let v = saved.removeValue(forKey: key) { AudioRank.setVolume(d.id, k, v) }
+            }
+        }
+        store.muted = muted
+        store.savedVolumes = saved
+        unprotected[k] = on ? failed : []
+        log(on ? "privacy \(k.rawValue) on; unprotected: \(failed)" : "privacy \(k.rawValue) off")
+        sync(k)
+    }
+
+    // MARK: camera in use
+
+    private func watchCameras() {
+        var types: [AVCaptureDevice.DeviceType] = [.builtInWideAngleCamera, .continuityCamera]
+        if #available(macOS 14.0, *) { types.append(.external) } else { types.append(.externalUnknown) }
+        inUseKVO = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .unspecified)
+            .devices.map { d in
+                d.observe(\.isInUseByAnotherApplication, options: [.initial, .new]) { [weak self] dev, _ in
+                    let uid = dev.uniqueID
+                    let inUse = dev.isInUseByAnotherApplication
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if inUse { self.camerasInUse.insert(uid) } else { self.camerasInUse.remove(uid) }
+                    }
+                }
+            }
     }
 
     // MARK: actions
 
     func use(_ k: Kind, _ uid: String) {
-        guard let d = devices(k).first(where: { $0.uid == uid }) else { return }
-        setDefault(k, d.id)
+        guard let d = available(k).first(where: { $0.uid == uid }) else { return }
+        select(k, d)
         log("\(k.rawValue) -> \(d.name) (manual)")
         sync(k)
     }
@@ -216,7 +335,7 @@ final class Model: ObservableObject {
         startMeter()
         poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            for k in Kind.allCases {
+            for k in Kind.audio {
                 if let c = self.current[k], let v = volume(c.id, k), abs(v - (self.volumes[k] ?? -1)) > 0.001 {
                     self.volumes[k] = v
                 }
@@ -224,8 +343,6 @@ final class Model: ObservableObject {
         }
         batteryTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshBatteries() }
     }
-
-    private var batteryTimer: Timer?
 
     private func stopLive() {
         poll?.invalidate()
@@ -242,6 +359,7 @@ final class Model: ObservableObject {
 
     func startMeter() {
         stopMeter()
+        if micsOff { meter = .muted; return }
         guard let d = current[.input] else { meter = .unavailable; return }
         // Opening a Bluetooth mic switches the headset to its call profile; never do that just to draw a meter.
         if d.isBluetooth { meter = .bluetooth; return }

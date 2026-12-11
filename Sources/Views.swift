@@ -8,9 +8,12 @@ struct PopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            PrivacyBar(m: m)
             DeviceSection(m: m, kind: .output)
             Divider()
             DeviceSection(m: m, kind: .input)
+            Divider()
+            DeviceSection(m: m, kind: .camera)
             Divider()
             footer
         }
@@ -35,6 +38,55 @@ struct PopoverView: View {
         }
         .buttonStyle(.borderless)
         .font(.callout)
+    }
+}
+
+struct PrivacyBar: View {
+    @ObservedObject var m: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                PrivacyButton(on: $m.micsOff, onIcon: "mic.slash.fill", offIcon: "mic",
+                              onLabel: "Mics off", offLabel: "Mics on",
+                              help: "Hardware-mute every microphone, including ones that connect later")
+                PrivacyButton(on: $m.soundOff, onIcon: "speaker.slash.fill", offIcon: "speaker.wave.2",
+                              onLabel: "Sound off", offLabel: "Sound on",
+                              help: "Mute every audio output")
+            }
+            ForEach(Kind.audio) { k in
+                if let names = m.unprotected[k], !names.isEmpty {
+                    Text("No mute or volume control, still live: \(names.joined(separator: ", "))")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
+struct PrivacyButton: View {
+    @Binding var on: Bool
+    let onIcon: String
+    let offIcon: String
+    let onLabel: String
+    let offLabel: String
+    let help: String
+
+    var body: some View {
+        Button { on.toggle() } label: {
+            Label(on ? onLabel : offLabel, systemImage: on ? onIcon : offIcon)
+                .font(.callout.weight(.medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .foregroundStyle(on ? Color.white : Color.primary)
+                .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.red : Color(nsColor: .quaternarySystemFill)))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityValue(on ? "On" : "Off")
     }
 }
 
@@ -90,7 +142,9 @@ struct CurrentCard: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                if let b = m.battery(for: dev) {
+                if kind == .camera, let dev, m.camerasInUse.contains(dev.uid) {
+                    InUseBadge()
+                } else if let b = m.battery(for: dev) {
                     BatteryView(b: b)
                 } else if let dev, !transportLabel(dev.transport).isEmpty {
                     Text(transportLabel(dev.transport))
@@ -114,6 +168,12 @@ struct CurrentCard: View {
                 }
             }
             if kind == .input { MeterRow(m: m) }
+            if kind == .camera {
+                Text("Followed by FaceTime and apps that use the system camera. Zoom and browsers keep their own choice.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .quaternarySystemFill)))
@@ -139,6 +199,8 @@ struct MeterRow: View {
             }
         case .bluetooth:
             note("Level hidden: opening a Bluetooth mic drops it to call quality")
+        case .muted:
+            note("All microphones are muted")
         case .denied:
             HStack {
                 note("Allow microphone access to see the input level")
@@ -211,6 +273,16 @@ struct BatteryView: View {
     }
 }
 
+/// Shown whenever any app has a camera open.
+struct InUseBadge: View {
+    var body: some View {
+        Label("In use", systemImage: "video.fill")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Color.green)
+            .help("An app has this camera open")
+    }
+}
+
 func batterySymbol(_ p: Int) -> String {
     switch p {
     case ..<13: "battery.0percent"
@@ -248,7 +320,9 @@ struct DeviceRow: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(p <= 20 ? Color.red : Color.secondary)
             }
-            if row.blocked {
+            if kind == .camera, m.camerasInUse.contains(row.uid) {
+                InUseBadge()
+            } else if row.blocked {
                 Text("Never auto")
                     .font(.caption)
                     .foregroundStyle(.secondary)

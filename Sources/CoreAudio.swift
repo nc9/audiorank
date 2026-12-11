@@ -4,15 +4,26 @@ import CoreAudio
 import Foundation
 
 enum Kind: String, CaseIterable, Identifiable {
-    case output, input
+    case output, input, camera
+    static let audio: [Kind] = [.output, .input]
     var id: String { rawValue }
     var scope: AudioObjectPropertyScope {
-        self == .input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput
+        switch self {
+        case .input: kAudioObjectPropertyScopeInput
+        case .output: kAudioObjectPropertyScopeOutput
+        case .camera: kAudioObjectPropertyScopeGlobal
+        }
     }
     var defaultSel: AudioObjectPropertySelector {
         self == .input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice
     }
-    var title: String { self == .input ? "Microphone" : "Output" }
+    var title: String {
+        switch self {
+        case .input: "Microphone"
+        case .output: "Output"
+        case .camera: "Camera"
+        }
+    }
 }
 
 struct Dev: Identifiable, Equatable {
@@ -113,6 +124,22 @@ func setVolume(_ id: AudioDeviceID, _ k: Kind, _ v: Float) {
     AudioObjectSetPropertyData(id, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &x)
 }
 
+/// Hardware mute on the main element, else on every channel. Returns false when the device has no mute control.
+@discardableResult
+func setMute(_ id: AudioDeviceID, _ k: Kind, _ on: Bool) -> Bool {
+    var any = false
+    for el in [kAudioObjectPropertyElementMain] + (1...8).map(UInt32.init) {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: k.scope, mElement: el)
+        guard AudioObjectHasProperty(id, &a) else { continue }
+        var settable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(id, &a, &settable) == noErr, settable.boolValue else { continue }
+        var v: UInt32 = on ? 1 : 0
+        if AudioObjectSetPropertyData(id, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &v) == noErr { any = true }
+        if el == kAudioObjectPropertyElementMain && any { break }
+    }
+    return any
+}
+
 func transportLabel(_ t: UInt32) -> String {
     switch t {
     case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: "Bluetooth"
@@ -129,8 +156,15 @@ func transportLabel(_ t: UInt32) -> String {
 }
 
 func symbol(for d: Dev?, _ k: Kind) -> String {
-    guard let d else { return k == .input ? "mic" : "speaker.wave.2" }
+    guard let d else { return k == .input ? "mic" : k == .camera ? "web.camera" : "speaker.wave.2" }
     let n = d.name.lowercased()
+    if k == .camera {
+        switch d.transport {
+        case kAudioDeviceTransportTypeContinuityCaptureWireless: return "iphone"
+        case kAudioDeviceTransportTypeBuiltIn: return "laptopcomputer"
+        default: return "web.camera"
+        }
+    }
     if n.contains("airpods max") { return "airpodsmax" }
     if n.contains("airpods pro") { return "airpodspro" }
     if n.contains("airpods") { return "airpods" }

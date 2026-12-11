@@ -24,8 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.delegate = self
 
-        model.$current
-            .map { symbol(for: $0[.output], .output) }
+        Publishers.CombineLatest3(model.$current, model.$micsOff, model.$soundOff)
+            .map { cur, micsOff, soundOff in
+                micsOff ? "mic.slash.fill" : soundOff ? "speaker.slash.fill" : symbol(for: cur[.output], .output)
+            }
             .removeDuplicates()
             .sink { [weak self] s in self?.setIcon(s) }
             .store(in: &subs)
